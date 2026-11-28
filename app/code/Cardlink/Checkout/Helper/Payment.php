@@ -290,7 +290,7 @@ class Payment extends AbstractHelper
      */
     private function getTransactionSuccessUrl()
     {
-        return $this->urlBuilder->getUrl('cardlink_checkout/payment/response', ['_secure' => true]);
+        return $this->urlBuilder->getUrl('cardlink_checkout/payment/returnrelay', ['_secure' => true]);
     }
 
     /**
@@ -300,7 +300,7 @@ class Payment extends AbstractHelper
      */
     private function getTransactionCancelUrl()
     {
-        return $this->urlBuilder->getUrl('cardlink_checkout/payment/response', ['_secure' => true]);
+        return $this->urlBuilder->getUrl('cardlink_checkout/payment/returnrelay', ['_secure' => true]);
     }
 
     /**
