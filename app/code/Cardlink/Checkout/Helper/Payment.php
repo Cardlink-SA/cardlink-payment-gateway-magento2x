@@ -290,7 +290,7 @@ class Payment extends AbstractHelper
      */
     private function getTransactionSuccessUrl()
     {
-        return $this->urlBuilder->getUrl('cardlink_checkout/payment/response', ['_secure' => true]);
+        return $this->getTransactionReturnUrl();
     }
 
     /**
@@ -300,7 +300,17 @@ class Payment extends AbstractHelper
      */
     private function getTransactionCancelUrl()
     {
-        return $this->urlBuilder->getUrl('cardlink_checkout/payment/response', ['_secure' => true]);
+        return $this->getTransactionReturnUrl();
+    }
+
+    private function getTransactionReturnUrl(): string
+    {
+        $route = class_exists(\Magento\Framework\Session\SessionStartChecker::class)
+            && class_exists(\Magento\Payment\Block\Transparent\Redirect::class)
+            ? 'cardlink_checkout/payment/returnrelay'
+            : 'cardlink_checkout/payment/response';
+
+        return $this->urlBuilder->getUrl($route, ['_secure' => true]);
     }
 
     /**
