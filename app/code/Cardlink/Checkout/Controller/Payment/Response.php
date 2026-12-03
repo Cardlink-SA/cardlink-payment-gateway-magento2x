@@ -7,6 +7,8 @@ use Cardlink\Checkout\Model\ApiFields;
 use Cardlink\Checkout\Model\PaymentStatus;
 use Cardlink\Checkout\Helper\Data;
 use Cardlink\Checkout\Helper\Payment;
+use Cardlink\Checkout\Service\CallbackLock;
+use Cardlink\Checkout\Service\Diagnostics;
 use Cardlink\Checkout\Service\OrderLookup;
 use Exception;
 use Magento\Checkout\Model\Session;
@@ -90,6 +92,16 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
     private $orderLookup;
 
     /**
+     * @var Diagnostics
+     */
+    private $diagnostics;
+
+    /**
+     * @var CallbackLock
+     */
+    private $callbackLock;
+
+    /**
      * Response constructor.
      *
      * @param Context $context
@@ -103,6 +115,8 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
      * @param OrderFactory $orderFactory
      * @param OrderLookup $orderLookup
      * @param FormKey $formKey
+     * @param Diagnostics|null $diagnostics
+     * @param CallbackLock|null $callbackLock
      */
     public function __construct(
         Context $context,
@@ -118,7 +132,9 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
         QuoteManagement $quoteManagement,
         OrderRepositoryInterface $orderRepository,
         OrderLookup $orderLookup,
-        FormKey $formKey
+        FormKey $formKey,
+        ?Diagnostics $diagnostics = null,
+        ?CallbackLock $callbackLock = null
     ) {
         $this->checkoutSession = $checkoutSession;
         $this->messageManager = $messageManager;
@@ -133,6 +149,8 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
         $this->orderRepository = $orderRepository;
         $this->orderLookup = $orderLookup;
         $this->formKey = $formKey;
+        $this->diagnostics = $diagnostics ?: ObjectManager::getInstance()->get(Diagnostics::class);
+        $this->callbackLock = $callbackLock ?: ObjectManager::getInstance()->get(CallbackLock::class);
 
         parent::__construct($context);
     }
@@ -153,14 +171,16 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
 
         if ($this->dataHelper->logDebugInfoEnabled()) {
             $this->logger->debug('Received payment gateway response from IP: ' . $clientIp);
-            $this->logger->debug(json_encode($responseData, JSON_PRETTY_PRINT));
+            $this->logger->debug(json_encode($this->paymentHelper->redactForLog($responseData), JSON_PRETTY_PRINT));
         }
+
+        $this->diagnostics->logCallbackContext('Payment response', $this->getRequest(), $responseData);
 
         // Security: Enforce HTTPS in production
         if (!$this->isSecureRequest() && !$this->isTestMode()) {
             $this->logger->warning('Payment response received over non-HTTPS connection from IP: ' . $clientIp);
             $this->messageManager->addErrorMessage(__('Secure connection required.'));
-            return $this->resultRedirectFactory->create()->setPath('checkout/cart', ['_secure' => true]);
+            return $this->redirectToCart();
         }
 
         // Security: Validate required fields are present
@@ -169,7 +189,7 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
         if (!empty($missingFields)) {
             $this->logger->warning('Payment response missing required fields: ' . implode(', ', $missingFields) . ' from IP: ' . $clientIp);
             $this->messageManager->addErrorMessage(__('Invalid payment response received.'));
-            return $this->resultRedirectFactory->create()->setPath('checkout/cart', ['_secure' => true, 'error' => 'invalid-response']);
+            return $this->redirectToCart(['error' => 'invalid-response']);
         }
 
         // Security: Validate signature for ALL requests upfront
@@ -177,32 +197,53 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
         if (!$isValidSignature) {
             $this->logger->warning('Payment response received invalid signature from IP: ' . $clientIp . ' for order: ' . ($responseData[ApiFields::OrderId] ?? 'unknown'));
             $this->messageManager->addErrorMessage(__('Invalid payment response received.'));
-            return $this->resultRedirectFactory->create()->setPath('checkout/cart', ['_secure' => true, 'error' => 'invalid-response']);
+            return $this->redirectToCart(['error' => 'invalid-response']);
         }
 
         // Security: Validate merchant ID matches configuration
         if (!$this->validateMerchantId($responseData)) {
             $this->logger->warning('Payment response received mismatched merchant ID from IP: ' . $clientIp);
             $this->messageManager->addErrorMessage(__('Invalid payment response received.'));
-            return $this->resultRedirectFactory->create()->setPath('checkout/cart', ['_secure' => true, 'error' => 'invalid-response']);
+            return $this->redirectToCart(['error' => 'invalid-response']);
         }
 
+        // Only one callback per order/quote at a time, or concurrent copies of the same
+        // response could each pass the check below and create or invoice an order.
+        $lockName = $this->callbackLock->acquire((string) $responseData[ApiFields::OrderId]);
+        if ($lockName === null) {
+            $alreadyProcessed = $this->isOrderAlreadyProcessed($responseData);
+            if ($alreadyProcessed !== null) {
+                return $this->redirectAlreadyProcessed($alreadyProcessed);
+            }
+            $this->logger->warning('Payment response: another callback for gateway order ID ' . $responseData[ApiFields::OrderId] . ' is still being processed.');
+            $this->messageManager->addNoticeMessage(__('Your payment is still being processed. You will receive an order confirmation by email shortly.'));
+            return $this->redirectToCart();
+        }
+
+        try {
+            return $this->processLockedResponse($responseData, $clientIp);
+        } finally {
+            $this->callbackLock->release($lockName);
+        }
+    }
+
+    /**
+     * Process a validated response while holding the callback lock.
+     *
+     * @param array $responseData
+     * @param string $clientIp
+     * @return ResultInterface
+     * @throws Exception
+     */
+    private function processLockedResponse(array $responseData, string $clientIp): ResultInterface
+    {
+        $orderId = 0;
         $status = $responseData[ApiFields::Status] ?? null;
 
         // Check if order has already been processed (by Response or Webhook controller)
         $alreadyProcessed = $this->isOrderAlreadyProcessed($responseData);
         if ($alreadyProcessed !== null) {
-            $order = $alreadyProcessed['order'];
-            $this->setSessionFromOrder($order);
-            $success = $alreadyProcessed['success'];
-            $orderId = $order->getIncrementId();
-            $message = $alreadyProcessed['success'] 
-                ? __('Payment has already been processed.') 
-                : __('Order has already been canceled.');
-            if ($this->dataHelper->logDebugInfoEnabled()) {
-                $this->logger->debug("Order {$orderId} already processed, skipping. State: {$order->getState()}");
-            }
-            return $this->handleRedirect($success, $message, $orderId);
+            return $this->redirectAlreadyProcessed($alreadyProcessed);
         }
 
         switch ($status) {
@@ -213,6 +254,9 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
                 $message = $result[1];
                 $success = true;
                 $this->logger->info('Payment response: Successfully processed payment for order ' . $orderId);
+                if ($result[2] === false) {
+                    return $this->redirectForeignSession();
+                }
                 break;
             case PaymentStatus::CANCELED:
             case PaymentStatus::REFUSED:
@@ -224,15 +268,41 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
                 $this->logger->info('Payment response: Processed failed/canceled payment with status: ' . $status);
                 break;
             default:
+                // Leave the order alone. A signed status the module does not know is either a
+                // gateway change or a tampered response (field borders in the digest can be
+                // shifted), and cancelling here could cancel an order that was actually paid.
+                // The background confirmation still settles the order.
                 $success = false;
-                $message = __('Unknown payment status received.');
-                $this->markOrderCanceled($responseData);
-                $this->clearSession();
-                $this->logger->warning('Payment response received unknown status: ' . $status . ' from IP: ' . $clientIp);
+                $message = (string) __('Unknown payment status received.');
+                $this->messageManager->addErrorMessage($message);
+                $this->logger->warning('Payment response received unknown status: ' . $status . ' from IP: ' . $clientIp . ' for gateway order ID ' . $responseData[ApiFields::OrderId] . '; order left unchanged.');
                 break;
         }
 
         return $this->handleRedirect($success, $message, $orderId);
+    }
+
+    /**
+     * Send the customer on for an order an earlier callback already processed.
+     *
+     * @param array $alreadyProcessed Result of isOrderAlreadyProcessed().
+     * @return ResultInterface
+     */
+    private function redirectAlreadyProcessed(array $alreadyProcessed): ResultInterface
+    {
+        $order = $alreadyProcessed['order'];
+        if (!$this->setSessionFromOrder($order)) {
+            return $this->redirectForeignSession();
+        }
+        $success = $alreadyProcessed['success'];
+        $orderId = $order->getIncrementId();
+        $message = $success
+            ? __('Payment has already been processed.')
+            : __('Order has already been canceled.');
+        if ($this->dataHelper->logDebugInfoEnabled()) {
+            $this->logger->debug("Order {$orderId} already processed, skipping. State: {$order->getState()}");
+        }
+        return $this->handleRedirect($success, (string) $message, $orderId);
     }
 
 
@@ -247,10 +317,13 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
         $payMethod = $responseData['payMethod'] ?? $responseData[ApiFields::PaymentMethod] ?? '';
         
         if ($payMethod === 'IRIS') {
+            $secretPath = Data::XML_PATH_CONFIG_IRIS_SHARED_SECRET;
             $secret = $this->dataHelper->getIrisSharedSecret();
         } elseif ($this->isGooglePayMerchant($responseData)) {
+            $secretPath = Data::XML_PATH_CONFIG_GOOGLEPAY_SHARED_SECRET;
             $secret = $this->dataHelper->getGooglePaySharedSecret();
         } else {
+            $secretPath = Data::XML_PATH_CONFIG_SHARED_SECRET;
             $secret = $this->dataHelper->getSharedSecret();
         }
 
@@ -259,12 +332,35 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
             $secret
         );
 
+        // Fallback: card and wallet payments can share one merchant account, so a response may
+        // be signed with the card shared secret even when a different secret was selected above.
+        // Try the card secret before rejecting an otherwise authentic response.
+        if (!$isValid) {
+            $cardSecret = $this->dataHelper->getSharedSecret();
+            if ($cardSecret !== '' && $cardSecret !== $secret
+                && $this->paymentHelper->validateResponseData($responseData, $cardSecret)) {
+                $secretPath = Data::XML_PATH_CONFIG_SHARED_SECRET;
+                $secret = $cardSecret;
+                $isValid = true;
+            }
+        }
+
         if (array_key_exists(ApiFields::XlsBonusDigest, $responseData)) {
             $isValid = $isValid && $this->paymentHelper->validateXlsBonusResponseData(
                 $responseData,
                 $secret
             );
         }
+
+        $this->diagnostics->logSignatureCheck(
+            'Payment response',
+            $this->getRequest(),
+            $responseData,
+            $secretPath,
+            (string) $secret,
+            (bool) $isValid
+        );
+
         return $isValid;
     }
 
@@ -272,7 +368,7 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
      * Process a successful payment response.
      *
      * @param array $responseData
-     * @return array [Order ID, message]
+     * @return array [Order ID, message, whether the order went into this session (null: no order)]
      * @throws LocalizedException
      * @throws Exception
      */
@@ -285,29 +381,21 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
 
         // Attempt to load the order by its increment ID. With "Create order and hold
         // stock" disabled there is none yet, and the orderid encodes the quote instead.
+        // Whether the order went into this browser's session; null while no order was resolved.
+        $sessionSet = null;
         $order = $orderId !== '' ? $this->paymentHelper->getOrderByIncrementId($orderId) : null;
         if ($order && $order->getId()) {
             $quote = $this->quoteFactory->create()->load($order->getQuoteId());
-            // Set session variables
-            $this->checkoutSession->setLastQuoteId($order->getQuoteId())
-                ->setLastSuccessQuoteId($order->getQuoteId())
-                ->setLastOrderId($order->getId())
-                ->setLastRealOrderId($order->getIncrementId())
-                ->setLastOrderStatus($order->getStatus());
-            $this->paymentHelper->markSuccessfulPayment($order, $responseData);
+            $sessionSet = $this->setSessionFromOrder($order);
+            $this->recordPayment($order, $responseData);
         } else {
             // If no order is found, treat it as a quote
             $quote = $this->paymentHelper->getQuoteById($parsed['quote_id']);
             if ($quote && $quote->getIsActive() && $quote->getId()) {
                 $order = $this->createOrderFromQuote($quote->getId());
                 $orderId = $order->getIncrementId();
-                // Set session variables
-                $this->checkoutSession->setLastQuoteId($quote->getId())
-                    ->setLastSuccessQuoteId($quote->getId())
-                    ->setLastOrderId($order->getId())
-                    ->setLastRealOrderId($order->getIncrementId())
-                    ->setLastOrderStatus($order->getStatus());
-                $this->paymentHelper->markSuccessfulPayment($order, $responseData);
+                $sessionSet = $this->setSessionFromOrder($order);
+                $this->recordPayment($order, $responseData);
             } else {
                 $this->logger->error(
                     'Payment response: no order and no active quote found for gateway order ID ' . $orderIdStr
@@ -322,7 +410,48 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
             $quote->save();
         }
 
-        return [$orderId, $message];
+        return [$orderId, $message, $sessionSet];
+    }
+
+    /**
+     * Mark the order paid, or log that it was held because the payment did not match it.
+     *
+     * A held order still exists and was charged, so the customer continues to the success
+     * page; the merchant reviews it from the order's hold comment.
+     *
+     * @param Order $order
+     * @param array $responseData
+     * @return void
+     */
+    private function recordPayment(Order $order, array $responseData): void
+    {
+        if (!$this->paymentHelper->markSuccessfulPayment($order, $responseData)) {
+            $this->logger->warning('Payment response: order ' . $order->getIncrementId() . ' was put on hold for review instead of being marked paid.');
+        }
+    }
+
+    /**
+     * Send the customer to the cart, breaking out of the payment IFRAME when checkout runs in one.
+     *
+     * @param array $params Extra route parameters.
+     * @return ResultInterface
+     */
+    private function redirectToCart(array $params = []): ResultInterface
+    {
+        $params = ['_secure' => true] + $params;
+
+        if ($this->dataHelper->doCheckoutInIframe()) {
+            $resultPage = $this->resultFactory->create(ResultFactory::TYPE_PAGE);
+            $block = $resultPage->getLayout()->getBlock('cardlinkcheckout.payment.response');
+            if ($block) {
+                $block->setRedirectUrl($this->urlBuilder->getUrl('checkout/cart', $params))
+                    ->setMessage('')
+                    ->setOrderId(0);
+                return $resultPage;
+            }
+        }
+
+        return $this->resultRedirectFactory->create()->setPath('checkout/cart', $params);
     }
 
     /**
@@ -358,22 +487,27 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
         // Ensure guest settings are properly configured before order creation
         $this->ensureQuoteIsReady($quote);
 
-        // Ensure we don't reuse a previously reserved order ID
-        if ($quote->getReservedOrderId()) {
-            $this->logger->warning("Quote {$quote->getId()} already had reserved order ID {$quote->getReservedOrderId()}, resetting.");
-        }
+        // Keep a reserved order ID across retries so failed submits don't burn increment IDs
+        $this->paymentHelper->ensureReservedOrderId($quote);
 
-        $quote->setReservedOrderId(null);
-        $quote->reserveOrderId();
-
-        $this->logger->info("Reserved new order ID {$quote->getReservedOrderId()} for quote {$quote->getId()}");
+        $this->logger->info("Using reserved order ID {$quote->getReservedOrderId()} for quote {$quote->getId()}");
 
         // Convert quote to order
         if ($this->isMagentoVersionBelow('2.3.0')) {
             $orderId = $this->quoteManagement->placeOrder($quote->getId());
             $order = $this->orderRepository->get($orderId);
         } else {
-            $order = $this->quoteManagement->submit($quote);
+            try {
+                $order = $this->quoteManagement->submit($quote);
+            } catch (LocalizedException $e) {
+                // The payment is already captured, so retry once with address punctuation
+                // Magento rejects (e.g. parentheses in the city) removed.
+                if (!$this->paymentHelper->sanitizeQuoteAddresses($quote)) {
+                    throw $e;
+                }
+                $this->logger->warning("Quote {$quote->getId()} failed validation ({$e->getMessage()}), retrying with a sanitized address.");
+                $order = $this->quoteManagement->submit($quote);
+            }
         }
 
         // Deactivate the quote so it can't be reused
@@ -504,22 +638,48 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
             return ['order' => $order, 'success' => false];
         }
 
+        // Order was put on hold because the payment did not match it (see markSuccessfulPayment).
+        // An order held before any gateway result was recorded is still processed.
+        if ($state === Order::STATE_HOLDED && $order->getPayment() && $order->getPayment()->getCardlinkTxId()) {
+            return ['order' => $order, 'success' => true];
+        }
+
         return null;
     }
 
     /**
-     * Set checkout session variables from an existing order.
+     * Set checkout session variables from an existing order, if this session may show it.
      *
      * @param Order $order
-     * @return void
+     * @return bool False when the session belongs to someone else and was left untouched.
      */
-    private function setSessionFromOrder(Order $order): void
+    private function setSessionFromOrder(Order $order): bool
     {
+        if (!$this->paymentHelper->sessionMayShowOrder($order)) {
+            $this->logger->warning('Payment response for order ' . $order->getIncrementId()
+                . ' arrived in a checkout session that does not belong to it; the session was left untouched.');
+            return false;
+        }
+
         $this->checkoutSession->setLastQuoteId($order->getQuoteId())
             ->setLastSuccessQuoteId($order->getQuoteId())
             ->setLastOrderId($order->getId())
             ->setLastRealOrderId($order->getIncrementId())
             ->setLastOrderStatus($order->getStatus());
+        return true;
+    }
+
+    /**
+     * Send a browser whose session does not own the order to the cart, without order details.
+     *
+     * @return ResultInterface
+     */
+    private function redirectForeignSession(): ResultInterface
+    {
+        $this->messageManager->addNoticeMessage(
+            __('Your payment is being processed. You will receive an order confirmation by email shortly.')
+        );
+        return $this->redirectToCart();
     }
 
     /**
@@ -689,7 +849,8 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
         // Consider test mode if any payment method is in sandbox
         return $environment === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT
             || $irisEnvironment === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT
-            || $this->dataHelper->getGooglePayTransactionEnvironment() === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT;
+            || ($this->dataHelper->isGooglePayEnabled()
+                && $this->dataHelper->getGooglePayTransactionEnvironment() === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT);
     }
 
     /**
@@ -700,6 +861,19 @@ class Response extends Action implements CsrfAwareActionInterface, HttpPostActio
      */
     private function isGooglePayMerchant(array $responseData): bool
     {
+        // Only treat a response as Google Pay when Google Pay is enabled; otherwise card
+        // responses keep using the card shared secret.
+        if (!$this->dataHelper->isGooglePayEnabled()) {
+            return false;
+        }
+
+        // Card and Google Pay can share one merchant account, so the merchant ID alone cannot
+        // tell them apart. Distinguish by the pay method the gateway reports.
+        $payMethod = strtolower(trim((string) ($responseData[ApiFields::PaymentMethod] ?? '')));
+        if ($payMethod !== 'googlepay') {
+            return false;
+        }
+
         $responseMerchantId = $responseData[ApiFields::MerchantId] ?? '';
         $googlePayMerchantId = $this->dataHelper->getGooglePayMerchantId();
         return $responseMerchantId && $googlePayMerchantId && $responseMerchantId === $googlePayMerchantId;

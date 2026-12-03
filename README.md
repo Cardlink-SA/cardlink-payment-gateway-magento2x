@@ -3,18 +3,28 @@
 - Contributors: cardlink
 - Tags: payments, payment-gateway
 - Requires at least: 2.2.6
-- Tested up to: 2.4.78
+- Tested up to: 2.4.8
 - Requires PHP: 7.x - 8.x
 - License: GPLv2 or later
 - License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
 ## Changelog
+- **1.3.8**
+  - Security hardening.
+  - Fix customers being logged out when returning from the payment gateway with SameSite=Lax cookies; SameSite=None cookie settings are no longer required on Magento 2.3.1 and later.
+  - Notify administrators in the admin panel when a new module version is published.
+- **1.3.7**
+  - Fix orders not being created for a captured payment when the address contains characters Magento rejects (e.g. parentheses in the city), and stop retries from consuming new order increment IDs.
+- **1.3.6**
+  - Fix card payments being wrongly rejected with "Invalid payment response received."; card payment responses are now verified with the card shared secret.
+- **1.3.5**
+  - Add diagnostic logging (shown when "Log debug info" is enabled) to help trace payment-response signature failures on multistore installations. Shared secrets are never written to the log.
 - **1.3.4**
-  - Fix capture of a pre-authorisation failing under PHP 8.5 with "Deprecated Functionality: Function curl_close() is deprecated". The transaction completed at the gateway, but Magento reported an error and left the order in "Authorized - Pending Capture".
-  - A PHP notice raised during a gateway call is no longer treated as a failed transaction. Magento turns every PHP diagnostic into an exception, so one raised after the request had already reached the gateway reported the payment as failed even though it had succeeded.
-  - Fix a successful capture being rejected when the gateway answers with an empty `ErrorCode` element, as some acquirer configurations do.
-  - Fix "Deprecated Functionality: ReflectionProperty::setAccessible()" raised on every page render under PHP 8.5 by the CSP policy plugin.
-  - The admin order page no longer queries the gateway when there is no Void button to hide. That query is now capped at 5 seconds and its answer cached, so a slow or unreachable gateway can no longer stall the page.
+  - Fix capture failing under PHP 8.5 even though the payment succeeded at the gateway.
+  - A PHP notice during a gateway call is no longer treated as a failed transaction.
+  - Fix a successful capture being rejected when the gateway returns an empty `ErrorCode`.
+  - Fix a PHP 8.5 deprecation notice on every page render from the CSP policy plugin.
+  - Speed up the admin order page by not querying the gateway when no Void button is shown.
 - **1.3.3**
   - Fix exception on the payment response page when "Create order and hold stock" is set to No. The order ID sent to the gateway carried its random suffix twice, so the response no longer resolved back to the quote and no order was created.
   - Fix "Original transaction is not found" (error code O2) on capture, refund and void. Stores upgraded from an earlier version never received the `cardlink_order_id` column, so the gateway transaction reference was lost on save. The column is now added on `bin/magento setup:upgrade`, and existing orders fall back to the reference recorded with the payment transaction.
@@ -179,11 +189,29 @@ Using an SSH console, go to your web root folder (or the folder your Magento sto
 # bin/magento setup:di:compile
 ```
 
-### Required Hosting Settings 
+### Cookie Settings (SameSite)
 
-For security reasons, Web browsers will not send target domain cookies when the referrer website is on another domain and data are POSTed unless the ``SameSite`` option of these cookies is set to the value ``None``. If you fail to properly configure the required hosting settings, customers returning from the payment gateway will be automatically logged out from their accounts. The following configuration instructions will manipulate all cookies set by your store to allow customer sessions to persist after returning from the payment gateway.
+The payment gateway sends the customer back to your store with a form post from its own domain. Browsers do not send cookies with ``SameSite=Lax`` (Magento's default) on such a cross-site post, so without special handling the customer would return without their session and be logged out.
 
-#### Apache Web Server
+Whether you need to change your hosting settings depends on your Magento version:
+
+| Magento version | Module version | Cookie settings |
+|---|---|---|
+| 2.3.1 and later | 1.3.8 and later | **No changes needed** |
+| 2.2.6 – 2.3.0 | any | ``SameSite=None`` required |
+| any | before 1.3.8 | ``SameSite=None`` required |
+
+Where ``SameSite=None`` is required, follow the instructions below. On Magento 2.3.1 and later, upgrading the module to 1.3.8 removes the need for them.
+
+From version 1.3.8, on Magento 2.3.1 and later, the gateway returns the customer to an intermediate page of the module that does not open a session. That page immediately forwards the payment result to your store from your store's own domain, so the browser includes the customer's session cookie and they stay logged in.
+
+If your store already sets ``SameSite=None`` using the instructions below, you can leave those settings in place after upgrading; the module works with either setting.
+
+#### SameSite=None Settings (Magento 2.2.6 – 2.3.0, or module before 1.3.8)
+
+The following configuration instructions will set ``SameSite=None`` on all cookies set by your store, so customer sessions persist after returning from the payment gateway.
+
+##### Apache Web Server
 
 For hosting solutions running the Apache web server software, you will need to add the following lines to your web site’s root ``.htaccess`` file. Make sure the ``mod_headers`` Apache module is installed and active.
 
@@ -193,7 +221,7 @@ Header always edit Set-Cookie ^(.*)$ $1;SameSite=None;Secure
 </IfModule>
 ```
 
-#### Nginx Web Server
+##### Nginx Web Server
 
 If your hosting provider uses the Nginx web server instead, you will need to add/edit the following lines of code to your virtual host’s configuration file.
 
@@ -204,7 +232,7 @@ location / {
 }
 ```
 
-#### Plesk Hosting Control Panel
+##### Plesk Hosting Control Panel
 
 If you are using Plesk and nginx in proxy mode, under ``Apache & nginx Setting for ... > Additional nginx directives`` add only the following line:
 
@@ -220,7 +248,7 @@ Header always edit Set-Cookie ^(.*)$ $1;SameSite=None;Secure
 </IfModule>
 ```
 
-#### Custom or Unknown Hosting
+##### Custom or Unknown Hosting
 
 If you do not have full control of your hosting services, or not very confident with such changes, you can try installing the [Veriteworks CookieFix](https://github.com/Veriteworks/CookieFix) extension.
 Follow the instructions on the extension's GitHub page and set the SameSite setting to None.

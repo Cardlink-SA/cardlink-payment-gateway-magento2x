@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<layout xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:noNamespaceSchemaLocation="urn:magento:framework:View/Layout/etc/layout_generic.xsd">
+    <container name="root" label="Root">
+        <!-- Not cacheable, or the PageCache layout plugin replaces the controller's no-store header with public caching headers. -->
+        <block class="Cardlink\Checkout\Block\ReturnRelay" name="cardlink_return_relay"
+               template="Cardlink_Checkout::return-relay.phtml" cacheable="false"/>
+    </container>
+</layout>

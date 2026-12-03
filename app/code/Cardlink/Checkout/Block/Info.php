@@ -59,22 +59,21 @@ class Info extends \Magento\Payment\Block\Info
                 $data[(string)__('Credit Card Type')] = strtoupper($payMethod);
             }
 
-            // If running in admin environment
-            //if (!$this->getIsSecureMode()) {
-            // If a stored token was used for the order.
+            // If a stored token was used for the order. The token ID on the payment was chosen in
+            // the browser, so only a card that belongs to the order's own customer is shown.
             if (($storedTokenId = $this->getInfo()->getCardlinkStoredToken()) > 0) {
-                // Retrieve information on the stored token.
-                $storedToken = $this->tokenizationHelper->getStoredToken($storedTokenId);
-                $typeName = $this->tokenizationHelper->getCardTypeName($storedToken->type);
+                $storedToken = $this->tokenizationHelper->getCustomerStoredToken(
+                    $this->getPaymentCustomerId(),
+                    $storedTokenId
+                );
 
-                // If the stored token was successfully retrieved.
                 if ($storedToken != null) {
                     // Display the last four digits of the card and its expiration date.
-                    $data[(string)__('Credit Card Type')] = __(strtoupper($typeName));
+                    $typeName = $this->tokenizationHelper->getCardTypeName($storedToken->type);
+                    $data[(string)__('Credit Card Type')] = __(strtoupper((string) $typeName));
                     $data[(string)__('Credit Card Number')] = sprintf('xxxx-%s (%s)', $storedToken->maskedCC, $storedToken->expirationDate);
                 }
             }
-            //}
 
             // Display the payment status (if the customer either proceeded with the payment, explicitly canceled or any other payment gateway event).
             if ($payStatus = $this->getInfo()->getCardlinkPayStatus()) {
@@ -93,5 +92,25 @@ class Info extends \Magento\Payment\Block\Info
         }
 
         return $transport->setData(array_merge($data, $transport->getData()));
+    }
+
+    /**
+     * The customer of the order or cart this payment belongs to; 0 for a guest.
+     *
+     * @return int
+     */
+    private function getPaymentCustomerId()
+    {
+        $info = $this->getInfo();
+
+        if ($info instanceof \Magento\Sales\Model\Order\Payment && $info->getOrder()) {
+            return (int) $info->getOrder()->getCustomerId();
+        }
+
+        if ($info instanceof \Magento\Quote\Model\Quote\Payment && $info->getQuote()) {
+            return (int) $info->getQuote()->getCustomerId();
+        }
+
+        return 0;
     }
 }

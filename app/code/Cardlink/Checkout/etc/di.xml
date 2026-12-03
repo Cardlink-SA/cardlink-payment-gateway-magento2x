@@ -13,10 +13,6 @@
         <plugin name="change_is_enable_method" type="Cardlink\Checkout\Plugin\Sales\Order\Email\Container\OrderIdentityPlugin"/>
     </type>
 
-    <type name="Magento\Csp\Model\CompositePolicyCollector">
-        <plugin name="cardlink_csp_allow_inline_script" type="Cardlink\Checkout\Plugin\Csp\AllowInlineScriptPlugin"/>
-    </type>
-
     <!-- ////////////////////////////////////////////////////////// -->
 
     <virtualType name="CardlinkCheckoutFacade" type="Cardlink\Checkout\Model\Method\Adapter">

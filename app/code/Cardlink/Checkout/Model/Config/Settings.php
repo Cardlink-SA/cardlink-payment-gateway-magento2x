@@ -109,6 +109,7 @@ class Settings implements ConfigProviderInterface
         $customer = $this->sessionFactory->create();
         $customerId = $customer->getCustomerId();
         $merchantId = $this->dataHelper->getMerchantId();
+        $allowsTokenization = $this->dataHelper->allowsTokenization() && $customerId;
 
         return [
             'payment' => [
@@ -117,11 +118,13 @@ class Settings implements ConfigProviderInterface
                     'description' => $this->dataHelper->getDescription(),
                     'acceptsInstallments' => $this->dataHelper->acceptsInstallments(),
                     'installmentsConfiguration' => $this->dataHelper->getInstallmentsConfiguration(),
-                    'allowsTokenization' => $this->dataHelper->allowsTokenization() && $customerId,
+                    'allowsTokenization' => $allowsTokenization,
                     'displayLogoInTitle' => $this->dataHelper->displayLogoInTitle(),
                     'checkoutInIFrame' => $this->dataHelper->doCheckoutInIframe(),
                     'logoUrl' => $this->dataHelper->getLogoUrl(),
-                    'storedTokens' => $this->tokenizationHelper->getCustomerPaymentTokens($customerId, true, false),
+                    'storedTokens' => $allowsTokenization
+                        ? $this->tokenizationHelper->getCustomerPaymentTokens($customerId, true, false)
+                        : [],
                     'cardTypeData' => $this->iconsProvider->getIcons()
                 ]
             ]

@@ -110,7 +110,10 @@ class AutoCancelPendingOrders
             // Exclude orders that are already paid or settled
             // (any of these indicates payment happened)
             ->addFieldToFilter('base_total_paid', [['null' => true], ['eq' => 0]])  // unpaid
-            ->addFieldToFilter('total_due', ['gt' => 0]);                           // still due
+            ->addFieldToFilter('total_due', ['gt' => 0])                            // still due
+            // A gateway transaction was recorded: the customer was charged, e.g. an order whose
+            // payment did not match it and could not be put on hold. Leave it for review.
+            ->addFieldToFilter('sop.cardlink_tx_id', [['null' => true], ['eq' => '']]);
 
         // Optional: exclude orders that already have invoices
         // (LEFT JOIN and require invoice NULL)

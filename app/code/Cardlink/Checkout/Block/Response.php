@@ -135,14 +135,16 @@ class Response extends \Magento\Framework\View\Element\Template
     public function getRedirectForm($autoSubmit = true)
     {
 
-        $ret = '<form name="cardlink_checkout" method="get" target="_top" action="' . $this->getRedirectUrl() . '">' . PHP_EOL;
+        $ret = '<form name="cardlink_checkout" method="get" target="_top" action="' . $this->escapeHtmlAttr((string) $this->getRedirectUrl()) . '">' . PHP_EOL;
         foreach ($this->getFormData() as $formFieldKey => $formFieldValue) {
-            $ret .= '<input type="hidden" name="' . $formFieldKey . '" value="' . $formFieldValue . '" />' . PHP_EOL;
+            $ret .= '<input type="hidden" name="' . $this->escapeHtmlAttr((string) $formFieldKey) . '" value="' . $this->escapeHtmlAttr((string) $formFieldValue) . '" />' . PHP_EOL;
         }
         $ret .= '</form>' . PHP_EOL;
 
         if ($autoSubmit) {
-            $ret .= '<script> window.addEventListener("load", function() { document.forms["cardlink_checkout"].submit(); }); </script>' . PHP_EOL;
+            $ret .= \Magento\Framework\App\ObjectManager::getInstance()
+                ->get(\Cardlink\Checkout\Service\InlineScriptRenderer::class)
+                ->render(' window.addEventListener("load", function() { document.forms["cardlink_checkout"].submit(); }); ') . PHP_EOL;
         }
 
         return $ret;

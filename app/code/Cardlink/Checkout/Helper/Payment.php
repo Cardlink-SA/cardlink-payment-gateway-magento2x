@@ -290,7 +290,7 @@ class Payment extends AbstractHelper
      */
     private function getTransactionSuccessUrl()
     {
-        return $this->urlBuilder->getUrl('cardlink_checkout/payment/response', ['_secure' => true]);
+        return $this->getTransactionReturnUrl();
     }
 
     /**
@@ -300,7 +300,23 @@ class Payment extends AbstractHelper
      */
     private function getTransactionCancelUrl()
     {
-        return $this->urlBuilder->getUrl('cardlink_checkout/payment/response', ['_secure' => true]);
+        return $this->getTransactionReturnUrl();
+    }
+
+    /**
+     * The customer returns through payment/returnrelay, which keeps a SameSite=Lax session
+     * cookie (see Controller\Payment\ReturnRelay). The relay depends on Magento's
+     * SessionStartChecker (2.3.1+); older versions post straight to payment/response.
+     *
+     * @return string
+     */
+    private function getTransactionReturnUrl(): string
+    {
+        $route = class_exists(\Magento\Framework\Session\SessionStartChecker::class)
+            ? 'cardlink_checkout/payment/returnrelay'
+            : 'cardlink_checkout/payment/response';
+
+        return $this->urlBuilder->getUrl($route, ['_secure' => true]);
     }
 
     /**
@@ -537,9 +553,14 @@ class Payment extends AbstractHelper
                         $payment->getCardlinkStoredToken()
                     );
 
-                    if ($paymentToken != null && $paymentToken->getIsActive() && !$paymentToken->getIsExpired()) {
+                    if ($paymentToken != null && $this->tokenizationHelper->isTokenUsable($paymentToken)) {
                         $formData[ApiFields::ExtTokenOptions] = 100;
                         $formData[ApiFields::ExtToken] = $paymentToken->getGatewayToken();
+                    } elseif ($paymentToken == null) {
+                        // Not this customer's card: forget the ID the browser sent so it is
+                        // never stored on the order. The customer pays with a new card instead.
+                        $payment->setCardlinkStoredToken(0);
+                        $this->saveStoredTokenReset($payment);
                     }
                 } else if ($payment->getCardlinkTokenizeCard()) {
                     $formData[ApiFields::ExtTokenOptions] = 100;
@@ -583,10 +604,27 @@ class Payment extends AbstractHelper
 
         if ($this->dataHelper->logDebugInfoEnabled()) {
             $this->logger->debug("Valid payment request created for {$descriptionPrefix} {$entityId}.");
-            $this->logger->debug(json_encode($signedFormData, JSON_PRETTY_PRINT));
+            $this->logger->debug(json_encode($this->redactForLog($signedFormData), JSON_PRETTY_PRINT));
         }
 
         return $signedFormData;
+    }
+
+    /**
+     * Mask the values that must not reach a log file.
+     *
+     * The stored-card token can be used to charge the card again, so it is never logged.
+     *
+     * @param array $data Request or response fields.
+     * @return array
+     */
+    public function redactForLog(array $data): array
+    {
+        if (isset($data[ApiFields::ExtToken]) && $data[ApiFields::ExtToken] !== '') {
+            $data[ApiFields::ExtToken] = '[redacted]';
+        }
+
+        return $data;
     }
 
     public function incrementalHash($len = 3)
@@ -640,20 +678,12 @@ class Payment extends AbstractHelper
      */
     public function validateResponseData($formData, $sharedSecret)
     {
-        $concatenatedData = '';
-
-        foreach (ApiFields::TRANSACTION_RESPONSE_DIGEST_CALCULATION_FIELD_ORDER as $field) {
-            if ($field != ApiFields::Digest) {
-                if (array_key_exists($field, $formData)) {
-                    $concatenatedData .= $formData[$field];
-                }
-            }
-        }
-
-        $concatenatedData .= $sharedSecret;
-        $generatedDigest = $this->GenerateDigest($concatenatedData);
-
-        return $formData[ApiFields::Digest] == $generatedDigest;
+        return $this->digestMatches(
+            $formData,
+            $sharedSecret,
+            ApiFields::TRANSACTION_RESPONSE_DIGEST_CALCULATION_FIELD_ORDER,
+            ApiFields::Digest
+        );
     }
 
     /**
@@ -667,20 +697,52 @@ class Payment extends AbstractHelper
      */
     public function validateXlsBonusResponseData($formData, $sharedSecret)
     {
+        return $this->digestMatches(
+            $formData,
+            $sharedSecret,
+            ApiFields::TRANSACTION_RESPONSE_XLSBONUS_DIGEST_CALCULATION_FIELD_ORDER,
+            ApiFields::XlsBonusDigest
+        );
+    }
+
+    /**
+     * Recalculate a response digest and compare it with the received one in constant time.
+     *
+     * An empty shared secret is rejected: the digest would then be a plain hash of the
+     * response fields, which anyone can compute. Non-string values (e.g. a field posted as
+     * an array) are rejected instead of being concatenated.
+     *
+     * @param array $formData The payment gateway response data.
+     * @param string|null $sharedSecret The shared secret code of the merchant.
+     * @param string[] $fieldOrder The fields covered by the digest, in digest order.
+     * @param string $digestField The field carrying the received digest.
+     * @return bool
+     */
+    private function digestMatches($formData, $sharedSecret, array $fieldOrder, string $digestField): bool
+    {
+        if (!is_array($formData) || !is_string($sharedSecret) || $sharedSecret === '') {
+            return false;
+        }
+
+        $receivedDigest = $formData[$digestField] ?? null;
+        if (!is_string($receivedDigest) || $receivedDigest === '') {
+            return false;
+        }
+
         $concatenatedData = '';
 
-        foreach (ApiFields::TRANSACTION_RESPONSE_XLSBONUS_DIGEST_CALCULATION_FIELD_ORDER as $field) {
-            if ($field != ApiFields::XlsBonusDigest) {
-                if (array_key_exists($field, $formData)) {
-                    $concatenatedData .= $formData[$field];
+        foreach ($fieldOrder as $field) {
+            if ($field != $digestField && array_key_exists($field, $formData)) {
+                if (!is_scalar($formData[$field]) && $formData[$field] !== null) {
+                    return false;
                 }
+                $concatenatedData .= $formData[$field];
             }
         }
 
         $concatenatedData .= $sharedSecret;
-        $generatedDigest = $this->GenerateDigest($concatenatedData);
 
-        return $formData[ApiFields::XlsBonusDigest] == $generatedDigest;
+        return hash_equals($this->generateDigest($concatenatedData), $receivedDigest);
     }
 
     /**
@@ -698,10 +760,19 @@ class Payment extends AbstractHelper
      *
      * @param object The order object.
      * @param array The data from the payment gateway's response.
+     * @return bool True when the order was marked as paid.
      */
     public function markSuccessfulPayment($order, $responseData)
     {
         if ($order != null && $order !== false && $order->getId()) {
+            // The response is authentic, but it may still be for a different amount than this
+            // order now totals - e.g. the cart was changed in another tab while the customer
+            // was at the payment page. Never mark such an order paid.
+            if (!$this->paymentMatchesOrder($order, $responseData)) {
+                $this->holdMismatchedPayment($order, $responseData);
+                return false;
+            }
+
             $charge = $responseData[ApiFields::OrderAmount];
 
             if ($this->dataHelper->logDebugInfoEnabled()) {
@@ -866,6 +937,109 @@ class Payment extends AbstractHelper
                     }
                 }
             }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Check that the gateway charged the amount and currency of the order.
+     *
+     * The payment request is built from the order's grand total and order currency, so the
+     * amount and currency the gateway reports back have to equal them.
+     *
+     * Both are required and strictly formatted. The response digest joins its fields with no
+     * separator, so characters can be moved from one field into the next without breaking
+     * it: an empty currency with "EUR" prepended to paymentTotal signs exactly like the
+     * original. Requiring the exact currency and a plain decimal amount pins those borders.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param array $responseData
+     * @return bool
+     */
+    public function paymentMatchesOrder($order, array $responseData): bool
+    {
+        $paid = $responseData[ApiFields::OrderAmount] ?? null;
+        if (!is_string($paid) && !is_int($paid) && !is_float($paid)) {
+            return false;
+        }
+        if (!preg_match('/^\d+(\.\d+)?$/', (string) $paid)) {
+            return false;
+        }
+
+        if (abs((float) $paid - (float) $order->getGrandTotal()) >= 0.01) {
+            return false;
+        }
+
+        $currency = $responseData[ApiFields::Currency] ?? null;
+        if (!is_string($currency) || !preg_match('/^[A-Za-z]{3}$/', $currency)) {
+            return false;
+        }
+
+        return strtoupper($currency) === strtoupper(trim((string) $order->getOrderCurrencyCode()));
+    }
+
+    /**
+     * Record a payment that does not match its order and put the order on hold for review.
+     *
+     * The gateway reference is stored on the payment for the merchant's review, but no invoice
+     * or payment transaction is created and the paid totals are left untouched, so the payment
+     * has to be refunded in the Cardlink portal rather than from the order.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param array $responseData
+     * @return void
+     */
+    private function holdMismatchedPayment($order, array $responseData): void
+    {
+        $payment = $order->getPayment();
+        $txId = (string) ($responseData[ApiFields::TransactionId] ?? '');
+
+        // A resent copy of a response that was already flagged.
+        if ($order->getState() === \Magento\Sales\Model\Order::STATE_HOLDED
+            && $txId !== '' && (string) $payment->getCardlinkTxId() === $txId) {
+            return;
+        }
+
+        $paid = (string) ($responseData[ApiFields::OrderAmount] ?? '');
+        $currency = (string) ($responseData[ApiFields::Currency] ?? '');
+        $comment = sprintf(
+            'Cardlink %s payment of %s %s does not match the order total of %s %s (transaction %s). '
+                . 'The order was put on hold and not invoiced: check the payment in the Cardlink portal, '
+                . 'then refund it or adjust and release the order.',
+            (string) ($responseData[ApiFields::Status] ?? ''),
+            $paid,
+            $currency,
+            number_format((float) $order->getGrandTotal(), 2, '.', ''),
+            (string) $order->getOrderCurrencyCode(),
+            $txId
+        );
+
+        $this->logger->warning("Order {$order->getIncrementId()}: {$comment}");
+
+        $payment->setCardlinkPayStatus($responseData[ApiFields::Status] ?? null);
+        $payment->setCardlinkTxId($txId);
+        $payment->setCardlinkPayMethod($responseData[ApiFields::PaymentMethod] ?? null);
+        $payment->setCardlinkPayRef($responseData[ApiFields::PaymentReferenceId] ?? null);
+        $payment->setCardlinkOrderId($responseData[ApiFields::OrderId] ?? null);
+
+        try {
+            $payment->save();
+        } catch (\Exception $e) {
+            $this->logger->error('Failed to save payment with Cardlink fields: ' . $e->getMessage());
+        }
+
+        $order->addStatusHistoryComment($comment);
+
+        try {
+            if ($order->canHold()) {
+                $order->hold();
+            }
+            $this->orderRepository->save($order);
+        } catch (\Exception $e) {
+            $this->logger->error("Failed to hold order {$order->getIncrementId()}: " . $e->getMessage());
         }
     }
 
@@ -929,6 +1103,88 @@ class Payment extends AbstractHelper
     }
 
     /**
+     * Persist a cleared stored-token ID on a quote or order payment.
+     *
+     * @param \Magento\Quote\Model\Quote\Payment|\Magento\Sales\Model\Order\Payment $payment
+     * @return void
+     */
+    private function saveStoredTokenReset($payment): void
+    {
+        if (!$payment->getId()) {
+            return;
+        }
+
+        try {
+            $payment->save();
+        } catch (\Exception $e) {
+            $this->logger->warning('Failed to clear an unowned stored card on payment ' . $payment->getId() . ': ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Whether the current checkout session is the one that placed the order.
+     *
+     * The customer leaves for the gateway with the order's quote still in their checkout
+     * session (order creation does not clear it), and a logged-in customer is recognised by
+     * their account as well.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @return bool
+     */
+    private function sessionOwnsOrder($order): bool
+    {
+        $sessionQuoteId = (int) $this->checkoutSession->getQuoteId();
+        if ($sessionQuoteId && $sessionQuoteId === (int) $order->getQuoteId()) {
+            return true;
+        }
+
+        $lastRealOrderId = (string) $this->checkoutSession->getLastRealOrderId();
+        if ($lastRealOrderId !== '' && $lastRealOrderId === (string) $order->getIncrementId()) {
+            return true;
+        }
+
+        $customerId = (int) $order->getCustomerId();
+        if ($customerId) {
+            $customerSession = \Magento\Framework\App\ObjectManager::getInstance()
+                ->get(\Magento\Customer\Model\Session::class);
+            return (int) $customerSession->getCustomerId() === $customerId;
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether the order may be loaded into the current checkout session for the success page.
+     *
+     * A signed gateway response can be posted through someone else's browser (the return relay
+     * re-posts it with that browser's cookies). Loading the order there would show a stranger's
+     * order, clear their cart on the success page and resend the order email. So the order is
+     * only loaded into the session that placed it, or into an empty one: a customer whose
+     * session was lost on the way back (SameSite cookies on Magento before 2.3.1) arrives with
+     * a fresh session that has no cart and no login, and still gets the success page.
+     *
+     * The checkout session keys its cart per website and the gateway returns the customer to
+     * the store they paid from, so multi-store setups compare like with like.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @return bool
+     */
+    public function sessionMayShowOrder($order): bool
+    {
+        if ($this->sessionOwnsOrder($order)) {
+            return true;
+        }
+
+        if ((int) $this->checkoutSession->getQuoteId()) {
+            return false;
+        }
+
+        $customerSession = \Magento\Framework\App\ObjectManager::getInstance()
+            ->get(\Magento\Customer\Model\Session::class);
+        return !$customerSession->isLoggedIn();
+    }
+
+    /**
      * Restore last active quote based on checkout session
      *
      * @return bool True if quote restored successfully, false otherwise
@@ -942,6 +1198,14 @@ class Payment extends AbstractHelper
 
             if ($quote && $quote->getId()) {
                 $quote->setIsActive(1)->setReservedOrderId(null)->save();
+
+                // A signed gateway response can be replayed through another customer's browser,
+                // so only put the cart back into a session that the order belongs to.
+                if (!$this->sessionOwnsOrder($order)) {
+                    $this->logger->info("Quote {$quote->getId()} of order {$order->getIncrementId()} was reactivated but not loaded into a session it does not belong to.");
+                    return false;
+                }
+
                 $this->checkoutSession->replaceQuote($quote);
 
                 if ($logEnabled) {
@@ -969,6 +1233,86 @@ class Payment extends AbstractHelper
         $order = $this->orderFactory->create();
         $this->orderResource->load($order, $incrementId, OrderInterface::INCREMENT_ID);
         return $order;
+    }
+
+    /**
+     * Make sure the quote carries a reserved order increment ID before it is submitted.
+     *
+     * A reserved ID is kept across retries, so a callback that fails inside submit() does not
+     * consume a new increment ID each time. It is persisted straight away for that reason,
+     * and replaced only when an order already uses it.
+     *
+     * @param Quote $quote
+     * @return void
+     */
+    public function ensureReservedOrderId(Quote $quote): void
+    {
+        $reservedId = $quote->getReservedOrderId();
+        if ($reservedId) {
+            $existing = $this->getOrderByIncrementId($reservedId);
+            if (!$existing || !$existing->getId()) {
+                return;
+            }
+            $this->logger->warning("Quote {$quote->getId()} reserved order ID {$reservedId} is already used by an order, resetting.");
+            $quote->setReservedOrderId(null);
+        }
+
+        $quote->reserveOrderId();
+        $quote->save();
+    }
+
+    /**
+     * Strip characters Magento's address validation rejects from the quote's address fields.
+     *
+     * Names and city accept Unicode letters, digits, hyphen, apostrophe and spaces, so a city such
+     * as "Σερρών (χωριό)" would otherwise stop QuoteManagement::submit() after the payment is captured.
+     * Street, company and region allow a little more punctuation, telephone and postcode their own sets.
+     *
+     * @param Quote $quote
+     * @return bool True when any value was changed.
+     */
+    public function sanitizeQuoteAddresses(Quote $quote): bool
+    {
+        // Characters to remove, per address field.
+        $nameChars = '/[^\p{L}\p{M}\d\-\'\s]+/u';
+        $disallowed = [
+            'city' => $nameChars,
+            'firstname' => $nameChars,
+            'middlename' => $nameChars,
+            'lastname' => $nameChars,
+            'region' => '/[^\p{L}\p{M}\d\-\'\.\s]+/u',
+            'company' => '/[^\p{L}\p{M}\d\-\'\.,&\/\s]+/u',
+            'street' => '/[^\p{L}\p{M}\d\-\'\.,#&\/\s]+/u',
+            'telephone' => '/[^\d+\-()\s]+/u',
+            'postcode' => '/[^\p{L}\d\-\s]+/u',
+        ];
+
+        $changed = false;
+        foreach ([$quote->getBillingAddress(), $quote->getShippingAddress()] as $address) {
+            if (!$address) {
+                continue;
+            }
+            foreach ($disallowed as $field => $pattern) {
+                $value = $address->getData($field);
+                if (!is_string($value) || $value === '') {
+                    continue;
+                }
+                // Street lines are stored newline-separated and stay separate.
+                $clean = implode("\n", array_map(function (string $line) use ($pattern): string {
+                    $line = preg_replace($pattern, ' ', $line);
+                    return trim(preg_replace('/\s+/u', ' ', (string)$line));
+                }, explode("\n", $value)));
+                if ($clean !== $value) {
+                    $this->logger->warning("Quote {$quote->getId()}: {$field} '{$value}' changed to '{$clean}' to pass address validation.");
+                    $address->setData($field, $clean);
+                    $changed = true;
+                }
+            }
+        }
+        if ($changed) {
+            $quote->save();
+        }
+        return $changed;
     }
 
     /**

@@ -7,7 +7,7 @@ define(
         'Magento_Checkout/js/model/quote',
         'Magento_Checkout/js/model/payment/additional-validators',
         'Magento_Checkout/js/model/full-screen-loader',
-        'mage/url',
+        'Cardlink_Checkout/js/action/redirect-to-gateway',
         'Magento_Checkout/js/action/set-payment-information',
         'Magento_Checkout/js/action/place-order',
     ],
@@ -17,7 +17,7 @@ define(
         quote,
         additionalValidators,
         fullScreenLoader,
-        url,
+        redirectToGateway,
         setPaymentInformationAction
     ) {
         'use strict';
@@ -91,9 +91,8 @@ define(
                     method: self.getData().method,
                     additional_data: self.getData().additional_data
                 }).done(function () {
-                    const redirectUrl = url.build('cardlink_checkout/payment/redirect');
                     fullScreenLoader.startLoader();
-                    window.location.replace(redirectUrl);
+                    redirectToGateway();
                 }).fail(function () {
                     self.isPlaceOrderActionAllowed(true);
                     fullScreenLoader.stopLoader();

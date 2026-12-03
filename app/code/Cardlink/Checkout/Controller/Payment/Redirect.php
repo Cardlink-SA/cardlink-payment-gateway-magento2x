@@ -5,6 +5,7 @@ namespace Cardlink\Checkout\Controller\Payment;
 use Cardlink\Checkout\Logger\Logger;
 use Cardlink\Checkout\Helper\Data;
 use Cardlink\Checkout\Helper\Payment;
+use Cardlink\Checkout\Service\Diagnostics;
 use Cardlink\Checkout\Service\OrderLookup;
 use Exception;
 use Magento\Checkout\Model\Session;
@@ -14,6 +15,7 @@ use Magento\Framework\App\ObjectManager;
 use Magento\Framework\Session\SessionManagerInterface;
 use Magento\Framework\Controller\ResultFactory;
 use Magento\Framework\Controller\Result\Raw;
+use Magento\Framework\Data\Form\FormKey\Validator as FormKeyValidator;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\View\Result\Page;
 use Magento\Framework\Registry;
@@ -33,6 +35,17 @@ class Redirect extends Action implements \Magento\Framework\App\PageCache\NotCac
     const METHOD_REGISTER = 'register';
     const METHOD_CUSTOMER = 'customer';
 
+    /**
+     * Payment methods this action may sign a gateway request for. The wallet codes cannot be
+     * set on a cart while the wallets are unavailable (see Data::WALLETS_AVAILABLE).
+     */
+    const CARDLINK_METHODS = [
+        \Cardlink\Checkout\Model\Config\Settings::CODE,
+        \Cardlink\Checkout\Model\Config\SettingsIris::CODE,
+        \Cardlink\Checkout\Model\Config\SettingsGooglePay::CODE,
+        \Cardlink\Checkout\Model\Config\SettingsApplePay::CODE,
+    ];
+
     protected $logger;
     private $checkoutSession;
     private $coreSession;
@@ -44,6 +57,8 @@ class Redirect extends Action implements \Magento\Framework\App\PageCache\NotCac
     private $orderLookup;
     private $registry;
     private $orderRepository;
+    private $diagnostics;
+    private $formKeyValidator;
 
     /**
      * Constructor
@@ -59,6 +74,8 @@ class Redirect extends Action implements \Magento\Framework\App\PageCache\NotCac
      * @param OrderLookup $orderLookup
      * @param Registry $registry
      * @param OrderRepositoryInterface $orderRepository
+     * @param Diagnostics|null $diagnostics
+     * @param FormKeyValidator|null $formKeyValidator
      */
     public function __construct(
         Context $context,
@@ -71,7 +88,9 @@ class Redirect extends Action implements \Magento\Framework\App\PageCache\NotCac
         QuoteManagement $quoteManagement,
         OrderLookup $orderLookup,
         Registry $registry,
-        OrderRepositoryInterface $orderRepository
+        OrderRepositoryInterface $orderRepository,
+        ?Diagnostics $diagnostics = null,
+        ?FormKeyValidator $formKeyValidator = null
     ) {
         $this->checkoutSession = $checkoutSession;
         $this->coreSession = $coreSession;
@@ -83,6 +102,8 @@ class Redirect extends Action implements \Magento\Framework\App\PageCache\NotCac
         $this->orderLookup = $orderLookup;
         $this->registry = $registry;
         $this->orderRepository = $orderRepository;
+        $this->diagnostics = $diagnostics ?: ObjectManager::getInstance()->get(Diagnostics::class);
+        $this->formKeyValidator = $formKeyValidator ?: ObjectManager::getInstance()->get(FormKeyValidator::class);
 
         parent::__construct($context);
     }
@@ -94,9 +115,28 @@ class Redirect extends Action implements \Magento\Framework\App\PageCache\NotCac
      */
     public function execute()
     {
+        // This action places the order (with "Create order and hold stock") and signs a payment
+        // request, so it only runs for the checkout's own form post: a cross-site link or image
+        // must not turn a shopper's cart into an order.
+        if (!$this->getRequest()->isPost() || !$this->formKeyValidator->validate($this->getRequest())) {
+            $this->logger->warning('Payment redirect refused: not a POST with a valid form key.');
+            $this->messageManager->addErrorMessage(__('Your session has expired. Please place your order again.'));
+            return $this->resultRedirectFactory->create()->setPath('checkout/cart', ['_secure' => true]);
+        }
+
         $quote = $this->checkoutSession->getQuote();
 
         $this->payment_method_selected = $quote->getPayment()->getMethod();
+
+        // Only sign a request for a cart that is paying with Cardlink. Magento validated the
+        // method's availability for the cart's store when it was set, so no store-scoped
+        // "enabled" check is repeated here.
+        if (!in_array($this->payment_method_selected, self::CARDLINK_METHODS, true)) {
+            $this->logger->warning('Payment redirect refused for quote ' . $quote->getId()
+                . ': payment method "' . $this->payment_method_selected . '" is not a Cardlink method.');
+            $this->messageManager->addErrorMessage(__('Please select a payment method and place your order again.'));
+            return $this->resultRedirectFactory->create()->setPath('checkout/cart', ['_secure' => true]);
+        }
 
         $isCreateOrderEnabled = $this->isCardSelected() ? $this->isCreateOrderEnabled()
             : ($this->isIrisSelected() && $this->isIrisCreateOrderEnabled());
@@ -118,6 +158,14 @@ class Redirect extends Action implements \Magento\Framework\App\PageCache\NotCac
                 : $this->paymentHelper->getFormDataForQuote($quote, $this->checkoutSession);
 
             if ($formData !== false) {
+                $this->diagnostics->logPaymentRequest(
+                    $this->getRequest(),
+                    $formData,
+                    (string) $quote->getPayment()->getMethod(),
+                    $quote->getStoreId(),
+                    (string) $this->paymentHelper->getPaymentGatewayDataPostUrl($quote->getPayment()->getMethod())
+                );
+
                 return $this->redirectToPaymentGateway($formData, $quote->getPayment()->getMethod());
             }
         } catch (Exception $ex) {

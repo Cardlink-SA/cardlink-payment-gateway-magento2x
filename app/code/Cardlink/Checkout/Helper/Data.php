@@ -21,6 +21,16 @@ use Psr\Log\LoggerInterface;
  */
 class Data extends AbstractHelper
 {
+    /**
+     * Whether this release ships Google Pay and Apple Pay.
+     *
+     * The 1.3.x line does not: its wallet controllers are not production ready, and leftover
+     * wallet settings in core_config_data, config.php or env.php (from an earlier build, at any
+     * scope) must not be able to switch them back on. 1.4.0, which ships the wallets, sets this
+     * to true. Every wallet check goes through isGooglePayEnabled() / isApplePayEnabled().
+     */
+    const WALLETS_AVAILABLE = false;
+
     const XML_PATH_CONFIG_ENABLED = 'payment/cardlink_checkout/active';
     const XML_PATH_CONFIG_ORDER_STATUS = 'payment/cardlink_checkout/order_status';
     const XML_PATH_CONFIG_SHORT_DESCRIPTION = 'payment/cardlink_checkout/description';
@@ -741,7 +751,8 @@ class Data extends AbstractHelper
      */
     public function isGooglePayEnabled()
     {
-        return (bool) self::getStoreConfigValue(self::XML_PATH_CONFIG_GOOGLEPAY_ENABLED);
+        return self::WALLETS_AVAILABLE
+            && (bool) self::getStoreConfigValue(self::XML_PATH_CONFIG_GOOGLEPAY_ENABLED);
     }
 
     /**
@@ -1007,7 +1018,8 @@ class Data extends AbstractHelper
      */
     public function isApplePayEnabled()
     {
-        return (bool) self::getStoreConfigValue(self::XML_PATH_CONFIG_APPLEPAY_ENABLED);
+        return self::WALLETS_AVAILABLE
+            && (bool) self::getStoreConfigValue(self::XML_PATH_CONFIG_APPLEPAY_ENABLED);
     }
 
     /**

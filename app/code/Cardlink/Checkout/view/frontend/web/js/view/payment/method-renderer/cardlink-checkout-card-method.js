@@ -7,7 +7,7 @@ define(
         'Magento_Checkout/js/model/quote',
         'Magento_Checkout/js/model/payment/additional-validators',
         'Magento_Checkout/js/model/full-screen-loader',
-        'mage/url',
+        'Cardlink_Checkout/js/action/redirect-to-gateway',
         'Magento_Checkout/js/action/set-payment-information',
         'Magento_Checkout/js/action/place-order',
     ],
@@ -17,7 +17,7 @@ define(
         quote,
         additionalValidators,
         fullScreenLoader,
-        url,
+        redirectToGateway,
         setPaymentInformationAction
     ) {
         'use strict';
@@ -191,13 +191,12 @@ define(
                     additional_data: self.getData().additional_data
                 }).done(function () {
 
-                    const redirectUrl = url.build('cardlink_checkout/payment/redirect');
                     if (window.checkoutConfig.payment.cardlink_checkout.checkoutInIFrame) {
                         fullScreenLoader.stopLoader();
-                        self.openPaymentGatewayInIFrame(redirectUrl);
+                        self.openPaymentGatewayInIFrame();
                     } else {
                         fullScreenLoader.startLoader();
-                        window.location.replace(redirectUrl);
+                        redirectToGateway();
                     }
                 }).fail(function () {
                     self.isPlaceOrderActionAllowed(true);
@@ -208,9 +207,9 @@ define(
             },
 
             /** Redirect to payment provider inside an IFRAME */
-            openPaymentGatewayInIFrame: function (gatewayurl) {
+            openPaymentGatewayInIFrame: function () {
                 const cardlinkCheckoutModal = document.getElementById('cardlink_checkout--modal');
-                document.getElementById('cardlink_checkout--modal-iframe').src = gatewayurl;
+                redirectToGateway(document.getElementById('cardlink_checkout--modal-iframe'));
                 cardlinkCheckoutModal.style.display = "block";
             }
         });

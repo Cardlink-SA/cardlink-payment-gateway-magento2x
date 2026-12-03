@@ -248,6 +248,18 @@ class Response extends Action implements \Magento\Framework\App\PageCache\NotCac
             $secret
         );
 
+        // Fallback: card and wallet payments can share one merchant account, so a response may
+        // be signed with the card shared secret even when a different secret was selected above.
+        // Try the card secret before rejecting an otherwise authentic response.
+        if (!$isValid) {
+            $cardSecret = $this->dataHelper->getSharedSecret();
+            if ($cardSecret !== '' && $cardSecret !== $secret
+                && $this->paymentHelper->validateResponseData($responseData, $cardSecret)) {
+                $secret = $cardSecret;
+                $isValid = true;
+            }
+        }
+
         if (array_key_exists(ApiFields::XlsBonusDigest, $responseData)) {
             $isValid = $isValid && $this->paymentHelper->validateXlsBonusResponseData(
                 $responseData,
@@ -662,7 +674,8 @@ class Response extends Action implements \Magento\Framework\App\PageCache\NotCac
         // Consider test mode if any payment method is in sandbox
         return $environment === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT
             || $irisEnvironment === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT
-            || $this->dataHelper->getGooglePayTransactionEnvironment() === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT;
+            || ($this->dataHelper->isGooglePayEnabled()
+                && $this->dataHelper->getGooglePayTransactionEnvironment() === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT);
     }
 
     /**
@@ -673,6 +686,19 @@ class Response extends Action implements \Magento\Framework\App\PageCache\NotCac
      */
     private function isGooglePayMerchant(array $responseData): bool
     {
+        // Only treat a response as Google Pay when Google Pay is enabled; otherwise card
+        // responses keep using the card shared secret.
+        if (!$this->dataHelper->isGooglePayEnabled()) {
+            return false;
+        }
+
+        // Card and Google Pay can share one merchant account, so the merchant ID alone cannot
+        // tell them apart. Distinguish by the pay method the gateway reports.
+        $payMethod = strtolower(trim((string) ($responseData[ApiFields::PaymentMethod] ?? '')));
+        if ($payMethod !== 'googlepay') {
+            return false;
+        }
+
         $responseMerchantId = $responseData[ApiFields::MerchantId] ?? '';
         $googlePayMerchantId = $this->dataHelper->getGooglePayMerchantId();
         return $responseMerchantId && $googlePayMerchantId && $responseMerchantId === $googlePayMerchantId;

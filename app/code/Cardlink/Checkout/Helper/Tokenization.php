@@ -107,15 +107,17 @@ class Tokenization extends AbstractHelper
     {
         $result = array();
 
-        if ($customerId) {
-            $this->searchCriteriaBuilder->addFilters(
-                [
-                    $this->filterBuilder->setField(PaymentTokenInterface::CUSTOMER_ID)
-                        ->setValue($customerId)
-                        ->create(),
-                ]
-            );
+        if (!$customerId) {
+            return $result;
         }
+
+        $this->searchCriteriaBuilder->addFilters(
+            [
+                $this->filterBuilder->setField(PaymentTokenInterface::CUSTOMER_ID)
+                    ->setValue($customerId)
+                    ->create(),
+            ]
+        );
 
         $this->searchCriteriaBuilder->addFilters(
             [
@@ -172,35 +174,14 @@ class Tokenization extends AbstractHelper
      */
     public function getCustomerStoredToken($customerId, $tokenId)
     {
-        /** @var PaymentTokenInterface $paymentToken */
-        $paymentToken = $this->paymentTokenRepository->getById($tokenId);
-
-        if ($paymentToken != null && $paymentToken->getCustomerId() == $customerId) {
-            $storedToken = new StoredToken();
-            $storedToken->loadData($paymentToken);
-            return $storedToken;
-        }
-
-        return null;
-    }
-
-    /**
-     * Retrieve a specific stored token by its entity ID.
-     * 
-     * @param int $tokenId The token's entity ID.
-     * 
-     * @return StoredToken|null
-     */
-    public function getStoredToken($tokenId)
-    {
-        /** @var PaymentTokenInterface $paymentToken */
-        $paymentToken = $this->paymentTokenRepository->getById($tokenId);
+        $paymentToken = $this->getCustomerPaymentToken($customerId, $tokenId);
 
         if ($paymentToken != null) {
             $storedToken = new StoredToken();
             $storedToken->loadData($paymentToken);
             return $storedToken;
         }
+
         return null;
     }
 
@@ -218,22 +199,56 @@ class Tokenization extends AbstractHelper
     }
 
     /**
-     * Retrieve a specific payment token belonging to a customer by its entity ID.
-     * 
+     * Retrieve a specific Cardlink payment token belonging to a customer by its entity ID.
+     *
+     * The token ID arrives from the browser, so it is only honoured for a registered customer
+     * who owns it, and only for tokens this module stored: the vault table is shared with
+     * every other payment method, and guest rows there have no customer ID at all.
+     *
      * @param int $customerId The customer's entity ID.
      * @param int $tokenId The token's entity ID.
-     * 
+     *
      * @return PaymentTokenInterface|null
      */
     public function getCustomerPaymentToken($customerId, $tokenId)
     {
+        $customerId = (int) $customerId;
+        $tokenId = (int) $tokenId;
+        if ($customerId <= 0 || $tokenId <= 0) {
+            return null;
+        }
+
         /** @var PaymentTokenInterface $paymentToken */
         $paymentToken = $this->paymentTokenRepository->getById($tokenId);
 
-        if ($paymentToken != null && $paymentToken->getCustomerId() == $customerId) {
-            return $paymentToken;
+        // The repository returns an empty model rather than null for an unknown ID.
+        if ($paymentToken == null || !$paymentToken->getEntityId()) {
+            return null;
         }
-        return null;
+
+        if ((int) $paymentToken->getCustomerId() !== $customerId
+            || $paymentToken->getPaymentMethodCode() !== \Cardlink\Checkout\Model\Config\Settings::CODE) {
+            return null;
+        }
+
+        return $paymentToken;
+    }
+
+    /**
+     * Whether a stored token may still be charged: active and not past its expiry date.
+     *
+     * @param PaymentTokenInterface $paymentToken
+     * @return bool
+     */
+    public function isTokenUsable(PaymentTokenInterface $paymentToken)
+    {
+        if (!$paymentToken->getIsActive()) {
+            return false;
+        }
+
+        // Same cut-off as getCustomerPaymentTokens() uses to hide expired cards at checkout.
+        $today = $this->dateTimeFactory->create('now', new \DateTimeZone('UTC'))->format('Y-m-d 00:00:00');
+        return (string) $paymentToken->getExpiresAt() > $today;
     }
 
     /**

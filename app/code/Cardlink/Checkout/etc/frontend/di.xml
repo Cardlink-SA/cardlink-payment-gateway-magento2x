@@ -6,9 +6,47 @@
  */
 -->
 <config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:framework:ObjectManager/etc/config.xsd">
-   
+
+    <!-- The payment return relay must not start a session; see Controller\Payment\ReturnRelay. -->
+    <type name="Magento\Framework\Session\SessionStartChecker">
+        <plugin name="cardlink_return_relay_session_checker"
+                type="Cardlink\Checkout\Plugin\ReturnRelaySessionChecker"/>
+    </type>
+
     <type name="Magento\Sales\Model\Order\Email\Container\OrderIdentity">
         <plugin name="change_is_enable_method" type="Cardlink\Checkout\Plugin\Sales\Order\Email\Container\OrderIdentityPlugin"/>
+    </type>
+
+    <!-- Google Pay / Apple Pay endpoints answer 404 while the payment method is disabled. -->
+    <type name="Cardlink\Checkout\Controller\Payment\GooglePayInit">
+        <plugin name="cardlink_wallet_enabled_guard" type="Cardlink\Checkout\Plugin\Controller\WalletEnabledGuard"/>
+    </type>
+    <type name="Cardlink\Checkout\Controller\Payment\GooglePayCreateXid">
+        <plugin name="cardlink_wallet_enabled_guard" type="Cardlink\Checkout\Plugin\Controller\WalletEnabledGuard"/>
+    </type>
+    <type name="Cardlink\Checkout\Controller\Payment\GooglePaySignData">
+        <plugin name="cardlink_wallet_enabled_guard" type="Cardlink\Checkout\Plugin\Controller\WalletEnabledGuard"/>
+    </type>
+    <type name="Cardlink\Checkout\Controller\Payment\GooglePayWallet">
+        <plugin name="cardlink_wallet_enabled_guard" type="Cardlink\Checkout\Plugin\Controller\WalletEnabledGuard"/>
+    </type>
+    <type name="Cardlink\Checkout\Controller\Payment\GooglePay3ds">
+        <plugin name="cardlink_wallet_enabled_guard" type="Cardlink\Checkout\Plugin\Controller\WalletEnabledGuard"/>
+    </type>
+    <type name="Cardlink\Checkout\Controller\Payment\ApplePayInit">
+        <plugin name="cardlink_wallet_enabled_guard" type="Cardlink\Checkout\Plugin\Controller\WalletEnabledGuard"/>
+    </type>
+    <type name="Cardlink\Checkout\Controller\Payment\ApplePayCreateXid">
+        <plugin name="cardlink_wallet_enabled_guard" type="Cardlink\Checkout\Plugin\Controller\WalletEnabledGuard"/>
+    </type>
+    <type name="Cardlink\Checkout\Controller\Payment\ApplePaySignData">
+        <plugin name="cardlink_wallet_enabled_guard" type="Cardlink\Checkout\Plugin\Controller\WalletEnabledGuard"/>
+    </type>
+    <type name="Cardlink\Checkout\Controller\Payment\ApplePayWallet">
+        <plugin name="cardlink_wallet_enabled_guard" type="Cardlink\Checkout\Plugin\Controller\WalletEnabledGuard"/>
+    </type>
+    <type name="Cardlink\Checkout\Controller\Payment\ApplePay3ds">
+        <plugin name="cardlink_wallet_enabled_guard" type="Cardlink\Checkout\Plugin\Controller\WalletEnabledGuard"/>
     </type>
 
     <type name="Magento\Checkout\Model\CompositeConfigProvider">

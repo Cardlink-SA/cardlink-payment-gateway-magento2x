@@ -3,22 +3,31 @@
 namespace Cardlink\Checkout\Helper;
 
 use Cardlink\Checkout\Logger\Logger;
-use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\App\Helper\AbstractHelper;
-use Magento\Framework\App\Config\Storage\WriterInterface;
-use Magento\Framework\App\Config\ScopeConfigInterface;
+use Magento\Framework\FlagManager;
 use Magento\Framework\Module\ResourceInterface;
 
 /**
  * Helper class containing methods to handle version checking functionalities.
- * 
+ *
  * @author Cardlink S.A.
  */
 class Version extends AbstractHelper
 {
-    const XML_PATH_LAST_SEEN_VERSION = 'payment/cardlink_checkout/last_seen_version';
-    const VERSION_DOWNLOAD_URL = 'https://github.com/Cardlink-SA/cardlink-checkout-magento-v2';
-    const PUBLISHED_MODULE_CONFIGURATION_XML_URL = 'https://raw.githubusercontent.com/Cardlink-SA/cardlink-checkout-magento-v2/main/app/code/Cardlink/Checkout/etc/module.xml';
+    const VERSION_DOWNLOAD_URL = 'https://github.com/Cardlink-SA/cardlink-payment-gateway-magento2x';
+    const PUBLISHED_MODULE_CONFIGURATION_XML_URL = 'https://raw.githubusercontent.com/Cardlink-SA/cardlink-payment-gateway-magento2x/main/app/code/Cardlink/Checkout/etc/module.xml';
+
+    /**
+     * Flag holding the last version an admin notification was posted for. A flag, not a config value: config reads
+     * are cached, so a value written by one cron run would not be seen by the next and the notice would repeat.
+     */
+    const FLAG_LAST_NOTIFIED_VERSION = 'cardlink_checkout_last_notified_version';
+
+    /**
+     * Seconds allowed for the request, so a slow or blocked connection cannot stall the cron group.
+     */
+    const CONNECT_TIMEOUT = 5;
+    const REQUEST_TIMEOUT = 10;
 
     /**
      * @var Logger
@@ -26,87 +35,64 @@ class Version extends AbstractHelper
     protected $logger;
 
     /**
-     * @var ResourceConnection
+     * @var ResourceInterface
      */
-    protected $resource;
+    protected $moduleResource;
 
     /**
-     * @var ScopeConfigInterface
+     * @var FlagManager
      */
-    protected $scopeConfig;
-
-    /**
-     * @var WriterInterface
-     */
-    protected $configWriter;
-
-    /**
-     * @var Data
-     */
-    protected $dataHelper;
+    protected $flagManager;
 
     /**
      * Constructor.
-     * 
+     *
      * @param Logger $logger
-     * @param ResourceConnection $resource
      * @param ResourceInterface $moduleResource
-     * @param ScopeConfigInterface $scopeConfig
-     * @param WriterInterface $configWriter
-     * @param Data $dataHelper
+     * @param FlagManager $flagManager
      */
     public function __construct(
         Logger $logger,
-        ResourceConnection $resource,
         ResourceInterface $moduleResource,
-        ScopeConfigInterface $scopeConfig,
-        WriterInterface $configWriter,
-        Data $dataHelper
+        FlagManager $flagManager
     ) {
         $this->logger = $logger;
-        $this->resource = $resource;
         $this->moduleResource = $moduleResource;
-        $this->scopeConfig = $scopeConfig;
-        $this->configWriter = $configWriter;
-        $this->dataHelper = $dataHelper;
+        $this->flagManager = $flagManager;
     }
 
     /**
-     * Returns the last seen version of the module stored in the database or the currently installed module version.
-     * 
+     * Returns the version to compare a published version against: the installed version, or the last version a
+     * notification was posted for if that is newer.
+     *
      * @return string
      */
     public function getLastSeenVersion()
     {
-        // Retrieve last seen module version from the config data store.
-        $version = $this->scopeConfig->getValue(
-            self::XML_PATH_LAST_SEEN_VERSION,
-            \Magento\Store\Model\ScopeInterface::SCOPE_STORE,
-            0
-        );
+        $installed = (string)$this->getCurrentlyInstalledVersion();
+        $notified = $this->flagManager->getFlagData(self::FLAG_LAST_NOTIFIED_VERSION);
 
-        // If no version already stored, return current module version.
-        if (!isset($version) || $version == '') {
-            $version = self::getCurrentlyInstalledVersion();
+        if (is_string($notified) && $notified !== '' && version_compare($notified, $installed, '>')) {
+            return $notified;
         }
 
-        return $version;
+        return $installed;
     }
 
     /**
-     * Stores a new version string to the database.
-     * 
-     * @param string The version string to store.
+     * Records the version a notification was posted for.
+     *
+     * @param string $version
      */
     public function setLastSeenVersion($version)
     {
-        $this->configWriter->save(self::XML_PATH_LAST_SEEN_VERSION, $version, ScopeConfigInterface::SCOPE_TYPE_DEFAULT, 0);
+        $this->flagManager->saveFlag(self::FLAG_LAST_NOTIFIED_VERSION, (string)$version);
     }
 
     /**
      * Retrieves the currently installed version of the module.
-     * 
-     * @param string
+     *
+     * @return string|false
      */
     public function getCurrentlyInstalledVersion()
     {
@@ -114,38 +100,54 @@ class Version extends AbstractHelper
     }
 
     /**
-     * Contact the module's code repository and retrieve the currently available version.
+     * Contacts the module's code repository and retrieves the currently published version.
+     *
+     * @return string|null The published version, or null when it could not be determined (the reason is logged).
      */
     public function getLatestPublishedVersion()
     {
-        try {
-
-            if (self::PUBLISHED_MODULE_CONFIGURATION_XML_URL == '') {
-                return array(
-                    'version' => self::getCurrentlyInstalledVersion(),
-                    'comment' => ''
-                );
-            }
-
-            $ch = curl_init();
-            curl_setopt($ch, CURLOPT_URL, self::PUBLISHED_MODULE_CONFIGURATION_XML_URL);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-            curl_setopt($ch, CURLOPT_HEADER, 1);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, 1);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 1);
-
-            $contentConfigXmlFile = curl_exec($ch);
-
-
-            $xml = simplexml_load_string($contentConfigXmlFile);
-            $modulesConfig = json_decode(json_encode($xml), TRUE);
-
-            return array(
-                'version' => $modulesConfig['module']['@attributes']['setup_version'],
-            );
-        } catch (\Exception $exception) {
-            $this->logger->error('Failed to fetch version update information.');
+        if (!function_exists('curl_init')) {
+            $this->logger->warning('Update check skipped: the PHP curl extension is not available.');
             return null;
         }
+
+        $ch = curl_init(self::PUBLISHED_MODULE_CONFIGURATION_XML_URL);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HEADER => false,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT,
+            CURLOPT_TIMEOUT => self::REQUEST_TIMEOUT,
+        ]);
+
+        $body = curl_exec($ch);
+        $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $error = curl_error($ch);
+        // No curl_close(): it does nothing since PHP 8.0 and is deprecated in PHP 8.5; the handle is freed with $ch.
+
+        if ($body === false || $status !== 200) {
+            $this->logger->warning(sprintf(
+                'Update check failed: could not fetch %s (HTTP %d%s).',
+                self::PUBLISHED_MODULE_CONFIGURATION_XML_URL,
+                $status,
+                $error !== '' ? ', ' . $error : ''
+            ));
+            return null;
+        }
+
+        $useInternalErrors = libxml_use_internal_errors(true);
+        $xml = simplexml_load_string($body, 'SimpleXMLElement', LIBXML_NONET);
+        libxml_clear_errors();
+        libxml_use_internal_errors($useInternalErrors);
+
+        $version = ($xml !== false && isset($xml->module['setup_version'])) ? (string)$xml->module['setup_version'] : '';
+
+        if (!preg_match('/^\d+(\.\d+){1,3}$/', $version)) {
+            $this->logger->warning('Update check failed: the published module.xml has no valid setup_version.');
+            return null;
+        }
+
+        return $version;
     }
 }

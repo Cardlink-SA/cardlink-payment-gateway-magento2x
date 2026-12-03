@@ -7,6 +7,8 @@ use Cardlink\Checkout\Model\ApiFields;
 use Cardlink\Checkout\Model\PaymentStatus;
 use Cardlink\Checkout\Helper\Data;
 use Cardlink\Checkout\Helper\Payment;
+use Cardlink\Checkout\Service\CallbackLock;
+use Cardlink\Checkout\Service\Diagnostics;
 use Cardlink\Checkout\Service\OrderLookup;
 use Exception;
 use Magento\Framework\App\CsrfAwareActionInterface;
@@ -78,6 +80,12 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
     /** @var OrderLookup */
     private $orderLookup;
 
+    /** @var Diagnostics */
+    private $diagnostics;
+
+    /** @var CallbackLock */
+    private $callbackLock;
+
     /**
      * Webhook constructor.
      *
@@ -90,6 +98,8 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
      * @param QuoteManagement $quoteManagement
      * @param OrderRepositoryInterface $orderRepository
      * @param OrderLookup $orderLookup
+     * @param Diagnostics|null $diagnostics
+     * @param CallbackLock|null $callbackLock
      */
     public function __construct(
         Context $context,
@@ -100,7 +110,9 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
         QuoteFactory $quoteFactory,
         QuoteManagement $quoteManagement,
         OrderRepositoryInterface $orderRepository,
-        OrderLookup $orderLookup
+        OrderLookup $orderLookup,
+        ?Diagnostics $diagnostics = null,
+        ?CallbackLock $callbackLock = null
     ) {
         $this->logger = $logger;
         $this->dataHelper = $dataHelper;
@@ -110,6 +122,8 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
         $this->quoteManagement = $quoteManagement;
         $this->orderRepository = $orderRepository;
         $this->orderLookup = $orderLookup;
+        $this->diagnostics = $diagnostics ?: ObjectManager::getInstance()->get(Diagnostics::class);
+        $this->callbackLock = $callbackLock ?: ObjectManager::getInstance()->get(CallbackLock::class);
 
         parent::__construct($context);
     }
@@ -162,8 +176,10 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
 
         if ($this->dataHelper->logDebugInfoEnabled()) {
             $this->logger->debug('Received background confirmation from IP: ' . $clientIp);
-            $this->logger->debug(json_encode($responseData, JSON_PRETTY_PRINT));
+            $this->logger->debug(json_encode($this->paymentHelper->redactForLog($responseData), JSON_PRETTY_PRINT));
         }
+
+        $this->diagnostics->logCallbackContext('Background confirmation', $this->getRequest(), $responseData);
 
         // Security: Enforce HTTPS in production
         if (!$this->isSecureRequest() && !$this->isTestMode()) {
@@ -221,6 +237,21 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
         }
 
         $status = $responseData[ApiFields::Status] ?? null;
+
+        // Only one callback per order/quote at a time, or concurrent copies of the same
+        // confirmation could each pass the check below and create or invoice an order.
+        $lockName = $this->callbackLock->acquire((string) $responseData[ApiFields::OrderId]);
+        if ($lockName === null) {
+            $this->logger->warning('Background confirmation: another callback for gateway order ID ' . $responseData[ApiFields::OrderId] . ' is still being processed.');
+            return $result->setData([
+                'success' => false,
+                'status' => 'busy',
+                'message' => 'This payment is already being processed, retry later',
+                'order_id' => null,
+                'order_state' => null,
+                'order_status' => null
+            ])->setHttpResponseCode(503);
+        }
 
         try {
             // Check if order has already been processed (by Response or Webhook controller)
@@ -292,6 +323,8 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
                 'order_state' => null,
                 'order_status' => null
             ])->setHttpResponseCode(500);
+        } finally {
+            $this->callbackLock->release($lockName);
         }
     }
 
@@ -306,10 +339,13 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
         $payMethod = $responseData['payMethod'] ?? $responseData[ApiFields::PaymentMethod] ?? '';
 
         if ($payMethod === 'IRIS') {
+            $secretPath = Data::XML_PATH_CONFIG_IRIS_SHARED_SECRET;
             $secret = $this->dataHelper->getIrisSharedSecret();
         } elseif ($this->isGooglePayMerchant($responseData)) {
+            $secretPath = Data::XML_PATH_CONFIG_GOOGLEPAY_SHARED_SECRET;
             $secret = $this->dataHelper->getGooglePaySharedSecret();
         } else {
+            $secretPath = Data::XML_PATH_CONFIG_SHARED_SECRET;
             $secret = $this->dataHelper->getSharedSecret();
         }
 
@@ -318,12 +354,35 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
             $secret
         );
 
+        // Fallback: card and wallet payments can share one merchant account, so a response may
+        // be signed with the card shared secret even when a different secret was selected above.
+        // Try the card secret before rejecting an otherwise authentic response.
+        if (!$isValid) {
+            $cardSecret = $this->dataHelper->getSharedSecret();
+            if ($cardSecret !== '' && $cardSecret !== $secret
+                && $this->paymentHelper->validateResponseData($responseData, $cardSecret)) {
+                $secretPath = Data::XML_PATH_CONFIG_SHARED_SECRET;
+                $secret = $cardSecret;
+                $isValid = true;
+            }
+        }
+
         if (array_key_exists(ApiFields::XlsBonusDigest, $responseData)) {
             $isValid = $isValid && $this->paymentHelper->validateXlsBonusResponseData(
                 $responseData,
                 $secret
             );
         }
+
+        $this->diagnostics->logSignatureCheck(
+            'Background confirmation',
+            $this->getRequest(),
+            $responseData,
+            $secretPath,
+            (string) $secret,
+            (bool) $isValid
+        );
+
         return $isValid;
     }
 
@@ -520,22 +579,27 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
         // Ensure guest settings are properly configured before order creation
         $this->ensureQuoteIsReady($quote);
 
-        // Ensure we don't reuse a previously reserved order ID
-        if ($quote->getReservedOrderId()) {
-            $this->logger->warning("Webhook: Quote {$quote->getId()} already had reserved order ID {$quote->getReservedOrderId()}, resetting.");
-        }
+        // Keep a reserved order ID across retries so failed submits don't burn increment IDs
+        $this->paymentHelper->ensureReservedOrderId($quote);
 
-        $quote->setReservedOrderId(null);
-        $quote->reserveOrderId();
-
-        $this->logger->info("Webhook: Reserved new order ID {$quote->getReservedOrderId()} for quote {$quote->getId()}");
+        $this->logger->info("Webhook: Using reserved order ID {$quote->getReservedOrderId()} for quote {$quote->getId()}");
 
         // Convert quote to order
         if ($this->isMagentoVersionBelow('2.3.0')) {
             $orderId = $this->quoteManagement->placeOrder($quote->getId());
             $order = $this->orderRepository->get($orderId);
         } else {
-            $order = $this->quoteManagement->submit($quote);
+            try {
+                $order = $this->quoteManagement->submit($quote);
+            } catch (LocalizedException $e) {
+                // The payment is already captured, so retry once with address punctuation
+                // Magento rejects (e.g. parentheses in the city) removed.
+                if (!$this->paymentHelper->sanitizeQuoteAddresses($quote)) {
+                    throw $e;
+                }
+                $this->logger->warning("Webhook: Quote {$quote->getId()} failed validation ({$e->getMessage()}), retrying with a sanitized address.");
+                $order = $this->quoteManagement->submit($quote);
+            }
         }
 
         // Deactivate the quote so it can't be reused
@@ -674,6 +738,12 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
             return ['order' => $order, 'success' => false];
         }
 
+        // Order was put on hold because the payment did not match it (see markSuccessfulPayment).
+        // An order held before any gateway result was recorded is still processed.
+        if ($state === Order::STATE_HOLDED && $order->getPayment() && $order->getPayment()->getCardlinkTxId()) {
+            return ['order' => $order, 'success' => true];
+        }
+
         return null;
     }
 
@@ -690,7 +760,8 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
         // Consider test mode if any payment method is in sandbox
         return $environment === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT
             || $irisEnvironment === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT
-            || $this->dataHelper->getGooglePayTransactionEnvironment() === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT;
+            || ($this->dataHelper->isGooglePayEnabled()
+                && $this->dataHelper->getGooglePayTransactionEnvironment() === \Cardlink\Checkout\Model\Config\Source\TransactionEnvironments::SANDBOX_ENVIRONMENT);
     }
 
     /**
@@ -701,6 +772,19 @@ class BackgroundConfirmation extends Action implements CsrfAwareActionInterface,
      */
     private function isGooglePayMerchant(array $responseData): bool
     {
+        // Only treat a response as Google Pay when Google Pay is enabled; otherwise card
+        // responses keep using the card shared secret.
+        if (!$this->dataHelper->isGooglePayEnabled()) {
+            return false;
+        }
+
+        // Card and Google Pay can share one merchant account, so the merchant ID alone cannot
+        // tell them apart. Distinguish by the pay method the gateway reports.
+        $payMethod = strtolower(trim((string) ($responseData[ApiFields::PaymentMethod] ?? '')));
+        if ($payMethod !== 'googlepay') {
+            return false;
+        }
+
         $responseMerchantId = $responseData[ApiFields::MerchantId] ?? '';
         $googlePayMerchantId = $this->dataHelper->getGooglePayMerchantId();
         return $responseMerchantId && $googlePayMerchantId && $responseMerchantId === $googlePayMerchantId;

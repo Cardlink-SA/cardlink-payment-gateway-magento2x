@@ -680,7 +680,7 @@ class CardlinkXmlApi
         $this->log($messageXml);
         $this->log('Canonicalized Message:');
         $this->log($canonicalized);
-        $this->log('Shared Secret (masked): ' . substr($this->sharedSecret, 0, 4) . '****');
+        $this->log('Shared Secret: ' . ($this->sharedSecret !== '' ? 'set' : 'EMPTY'));
         
         $dataToHash = $canonicalized . $this->sharedSecret;
         $digest = base64_encode(hash('sha256', $dataToHash, true));

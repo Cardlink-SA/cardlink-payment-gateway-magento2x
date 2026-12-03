@@ -56,7 +56,9 @@ class Redirect extends \Magento\Framework\View\Element\Template
         $ret .= '</form>' . PHP_EOL;
 
         if ($autoSubmit) {
-            $ret .= '<script> window.addEventListener("load", function() { document.forms["cardlink_checkout"].submit(); }); </script>' . PHP_EOL;
+            $ret .= \Magento\Framework\App\ObjectManager::getInstance()
+                ->get(\Cardlink\Checkout\Service\InlineScriptRenderer::class)
+                ->render(' window.addEventListener("load", function() { document.forms["cardlink_checkout"].submit(); }); ') . PHP_EOL;
         }
 
         return $ret;
